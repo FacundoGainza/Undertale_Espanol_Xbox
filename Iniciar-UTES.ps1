@@ -7,9 +7,9 @@ $ErrorActionPreference = 'Stop'
 $dir         = $PSScriptRoot
 $tmpEsperado = Join-Path (Join-Path $env:LOCALAPPDATA 'Temp') 'IXP000.TMP'
 $fuente      = Join-Path $dir 'data.win'
-$respaldo    = Join-Path $dir 'data.win.orig'
 $esperaCarp  = 120
 $esperaCopia = 30
+$appId       = $null
 
 function Fallar($mensaje) {
     Write-Host ''
@@ -25,58 +25,113 @@ Write-Host "Usuario      : $env:USERNAME"
 Write-Host "Temp usuario : $env:TEMP"
 Write-Host ''
 
-$lnkJuego = Get-ChildItem -LiteralPath $dir -Filter 'UNDERTALE*.lnk' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-$lnkTmp   = Get-ChildItem -LiteralPath $dir -Filter 'IXP000*.lnk'    -File -ErrorAction SilentlyContinue | Select-Object -First 1
-
-if (-not $lnkJuego) { Fallar "No se encontro el acceso directo del juego (UNDERTALE*.lnk) en $dir" }
-if (-not $lnkTmp)   { Fallar "No se encontro el acceso directo de IXP000.TMP (IXP000*.lnk) en $dir" }
 if (-not (Test-Path -LiteralPath $fuente)) { Fallar "No se encontro el data.win traducido en $fuente" }
 
-$shell = New-Object -ComObject WScript.Shell
-$objeto = $shell.CreateShortcut($lnkTmp.FullName)
-$tmpDir = $objeto.TargetPath
+$todasApps = @(Get-StartApps -ErrorAction SilentlyContinue)
+$app = $todasApps | Where-Object { $_.Name -ieq 'UNDERTALE' } | Select-Object -First 1
+if (-not $app) { $app = $todasApps | Where-Object { $_.Name -match '(?i)undertale' } | Select-Object -First 1 }
+if ($app) {
+    $appId = $app.AppID
+} else {
+    $paquete = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)undertale' }) | Select-Object -First 1
+    if ($paquete) { $appId = $paquete.PackageFamilyName + '!App' }
+}
+if (-not $appId) { $appId = '8-4Ltd.Undertale-Windows10_c74r4999cqbdr!App' }
 
-if (-not $tmpDir) { Fallar "El acceso directo '$($lnkTmp.Name)' no tiene destino definido" }
-
-$tmpDir     = $tmpDir.TrimEnd('\')
-$tmpEsperado = $tmpEsperado.TrimEnd('\')
-
-Write-Host "Acceso directo IXP000.TMP -> $tmpDir"
-Write-Host "Ruta esperada             -> $tmpEsperado"
+Write-Host "Aplicacion : $appId"
+Write-Host "Temp IXP   : $tmpEsperado"
 Write-Host ''
 
-if ($tmpDir -ine $tmpEsperado) {
-    if ($tmpDir -match '(?i)\\Users\\([^\\]+)\\') { $usuarioMal = $Matches[1] }
-    else { $usuarioMal = Split-Path -Leaf (Split-Path -Parent $tmpDir) }
-    Write-Host 'El acceso directo de IXP000.TMP NO corresponde a este usuario.' -ForegroundColor Yellow
-    Write-Host "  Apunta al usuario : $usuarioMal"
-    Write-Host "  Usuario actual    : $env:USERNAME"
-    Write-Host ''
-    if (-not $Force) {
-        Fallar ("Recreate el acceso directo para que apunte a: $tmpEsperado" + [Environment]::NewLine +
-                "     (o ejecuta este script con -Force para ignorar la comprobacion)")
+$raicesTemp = @()
+foreach ($raiz in @($env:LOCALAPPDATA, $env:TEMP, (Join-Path $env:SystemRoot 'Temp'))) {
+    if ($raiz -and (Test-Path -LiteralPath $raiz)) {
+        $raicesTemp += (Resolve-Path -LiteralPath $raiz).Path
     }
-    Write-Host 'Continuando por -Force: se usara la ruta del acceso directo.' -ForegroundColor Yellow
-    Write-Host ''
 }
-else {
-    Write-Host 'Acceso directo correcto para este usuario.' -ForegroundColor Green
-    Write-Host ''
+$raicesTemp = @($raicesTemp | Select-Object -Unique)
+
+function Obtener-CarpetasIXP {
+    $carpetas = @()
+    foreach ($raiz in $raicesTemp) {
+        Get-ChildItem -LiteralPath $raiz -Directory -Filter 'IXP*.TMP' -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Name -match '(?i)^IXP\d{3}\.TMP$') { $carpetas += $_ }
+        }
+    }
+    $unicas = @{}
+    foreach ($c in $carpetas) { $unicas[$c.FullName] = $c }
+    return @($unicas.Values)
 }
 
+function Obtener-Marca($carpeta) {
+    $datos = Join-Path $carpeta.FullName 'data.win'
+    if (Test-Path -LiteralPath $datos) { return (Get-Item -LiteralPath $datos).LastWriteTimeUtc }
+    return $carpeta.LastWriteTimeUtc
+}
+
+$rutasIXP = @($tmpEsperado)
+if ($env:TEMP) { $rutasIXP += Join-Path $env:TEMP 'IXP000.TMP' }
+$rutasIXP = @($rutasIXP | Select-Object -Unique)
+
+foreach ($rutaIXP in $rutasIXP) {
+    if (Test-Path -LiteralPath $rutaIXP) {
+        try {
+            Remove-Item -LiteralPath $rutaIXP -Recurse -Force -ErrorAction Stop
+            Write-Host "Carpeta IXP eliminada: $rutaIXP" -ForegroundColor Yellow
+        } catch {
+            Fallar "No se pudo eliminar $rutaIXP : $($_.Exception.Message)"
+        }
+    }
+}
+
+$lineaBase = @{}
+foreach ($c in (Obtener-CarpetasIXP)) { $lineaBase[$c.FullName] = Obtener-Marca $c }
+
+$inicioUtc = [DateTime]::UtcNow
 $reloj = [System.Diagnostics.Stopwatch]::StartNew()
 
-Write-Host 'Lanzando el juego...' -ForegroundColor Cyan
-Start-Process -FilePath $lnkJuego.FullName
+Write-Host 'Lanzando UNDERTALE con la aplicacion de Microsoft/Xbox...' -ForegroundColor Cyan
+try {
+    Start-Process -FilePath "shell:AppsFolder\$appId"
+} catch {
+    try {
+        Start-Process -FilePath 'msgamelaunch://shortcutLaunch/?ProductId=9N046HWGQ4J2&Exe=App'
+    } catch {
+        Fallar "No se pudo lanzar UNDERTALE: $($_.Exception.Message)"
+    }
+}
 Write-Host ''
 
-while (-not (Test-Path -LiteralPath $tmpDir)) {
-    if ($reloj.Elapsed.TotalSeconds -gt $esperaCarp) {
-        Fallar "El juego no creo la carpeta $tmpDir en $esperaCarp s. El juego se lanzo?"
+$tmpDir = $null
+while (-not $tmpDir) {
+    $candidatas = @()
+    foreach ($c in (Obtener-CarpetasIXP)) {
+        $marca = Obtener-Marca $c
+        $nueva = -not $lineaBase.ContainsKey($c.FullName)
+        $cambio = $lineaBase.ContainsKey($c.FullName) -and $marca -gt $lineaBase[$c.FullName]
+        $reciente = $marca -ge $inicioUtc.AddSeconds(-2)
+        if (-not ($nueva -or $cambio -or $reciente)) { continue }
+        $datos = Join-Path $c.FullName 'data.win'
+        $candidatas += [pscustomobject]@{
+            Ruta       = $c.FullName
+            Marca      = $marca
+            TieneDatos = (Test-Path -LiteralPath $datos)
+            Esperada   = ($c.FullName -ieq $tmpEsperado)
+        }
     }
-    Start-Sleep -Milliseconds 200
+    if ($candidatas.Count -gt 1 -and -not $Force) {
+        Write-Host 'Se detectaron varias carpetas IXP; se usara la mas reciente:' -ForegroundColor Yellow
+        $candidatas | ForEach-Object { Write-Host "  $($_.Ruta)" -ForegroundColor DarkGray }
+    }
+    if ($candidatas.Count -gt 0) {
+        $elegida = $candidatas | Sort-Object -Property Esperada, TieneDatos, Marca -Descending | Select-Object -First 1
+        $tmpDir = $elegida.Ruta
+    }
+    if (-not $tmpDir -and $reloj.Elapsed.TotalSeconds -gt $esperaCarp) {
+        Fallar "No se detecto ninguna carpeta IXP*.TMP nueva en $esperaCarp s."
+    }
+    if (-not $tmpDir) { Start-Sleep -Milliseconds 200 }
 }
-Write-Host ("Carpeta creada en {0:N1} s" -f $reloj.Elapsed.TotalSeconds) -ForegroundColor Green
+Write-Host ("Carpeta IXP detectada en {0:N1} s: {1}" -f $reloj.Elapsed.TotalSeconds, $tmpDir) -ForegroundColor Green
 
 $destino = Join-Path $tmpDir 'data.win'
 $reloj.Restart()
@@ -97,18 +152,6 @@ while ($true) {
     Start-Sleep -Milliseconds 100
 }
 Write-Host ("data.win disponible en {0:N1} s" -f $reloj.Elapsed.TotalSeconds) -ForegroundColor Green
-Write-Host ''
-
-if (-not (Test-Path -LiteralPath $respaldo)) {
-    try {
-        [System.IO.File]::Copy($destino, $respaldo, $false)
-        Write-Host "Copia de seguridad del original: $respaldo" -ForegroundColor Green
-    } catch {
-        Write-Host "No se pudo guardar la copia de seguridad: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-} else {
-    Write-Host "Copia de seguridad ya existente: $respaldo" -ForegroundColor DarkGray
-}
 Write-Host ''
 
 $reloj.Restart()
